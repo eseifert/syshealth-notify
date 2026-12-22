@@ -3,15 +3,12 @@
 Shows a desktop notification when a filesystem becomes read-only or the kernel reports filesystem,
 disk, hardware or internal errors. Without it, you often only notice when programs fail to save.
 
-> **Changes can no longer be saved**
+> **Files can no longer be saved**
 >
-> The system has stopped writing to a disk, usually to protect your data after an error. New changes
-> to files on it will be lost. Save open work to a USB stick or network drive and back up important
-> files before you restart the computer.
+> Save open work to another drive before you restart.
 >
-> Technical details: /dev/nvme0n1p3 on / became read-only\
-> Full report: /run/user/1000/syshealth-notify/report-20260101-120000.txt (deleted on restart, copy
-> it to a USB stick first)
+> Details: /dev/nvme0n1p3 on / became read-only\
+> Report: /run/user/1000/syshealth-notify/report-20260101-120000.txt (lost on restart)
 
 The text is meant for everyone, the report for whoever investigates the problem. It contains the
 kernel messages, the kernel version, the state of all disk filesystems and their error counters.

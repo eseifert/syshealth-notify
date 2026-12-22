@@ -31,27 +31,16 @@ DISK_FS = {"btrfs", "ext2", "ext3", "ext4", "xfs", "f2fs", "bcachefs", "vfat", "
 
 # {key: (title, explanation)}, written for people who do not know what a filesystem is.
 MESSAGES = {
-    "readonly": (
-        "Changes can no longer be saved",
-        "The system has stopped writing to a disk, usually to protect your data after an error. "
-        "New changes to files on it will be lost. Save open work to a USB stick or network drive "
-        "and back up important files before you restart the computer."),
-    "fs": (
-        "Problem with stored files",
-        "The system found errors in the data on a disk. Some files may be damaged. Back up "
-        "important files soon, but keep your older backups as well."),
-    "disk": (
-        "A disk is not working properly",
-        "The computer had trouble reading from or writing to a disk. The disk may be failing or "
-        "badly connected. Back up important files soon."),
-    "hardware": (
-        "The computer reported a hardware problem",
-        "A component such as the processor or memory reported an error. If this happens again, "
-        "have the computer checked. Make sure that you have a current backup."),
-    "kernel": (
-        "The system had an internal error",
-        "The computer may become unstable. Save your work and restart when it suits you. If this "
-        "happens again, ask someone with Linux experience for help."),
+    "readonly": ("Files can no longer be saved",
+                 "Save open work to another drive before you restart."),
+    "fs": ("Damaged data on a disk",
+           "Some files may be damaged. Back up important files, but keep older backups."),
+    "disk": ("Disk problem",
+             "A disk could not be read or written. Back up important files."),
+    "hardware": ("Hardware problem",
+                 "The processor or memory reported an error. If this repeats, have the computer checked."),
+    "kernel": ("Internal system error",
+               "The computer may become unstable. Save your work and restart."),
 }
 
 # (key, pattern), first match wins
@@ -282,11 +271,11 @@ class Notifier:
 def compose(key, detail, count, report_path):
     title, explanation = MESSAGES[key]
     more = f" (+{count - 1} more)" if count > 1 else ""
-    body = f"{explanation}\n\nTechnical details: {detail[:200]}{more}"
+    body = f"{explanation}\n\nDetails: {detail[:120]}{more}"
     if report_path:
-        body += f"\nFull report: {report_path}"
+        body += f"\nReport: {report_path.replace(os.path.expanduser('~/'), '~/', 1)}"
         if report_path.startswith("/run/"):
-            body += " (deleted on restart, copy it to a USB stick first)"
+            body += " (lost on restart)"
     return title, body
 
 
