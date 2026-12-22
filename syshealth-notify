@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Desktop notifications for filesystem, disk and hardware errors.
+
+Runs in the user session, needs no root and does not depend on the journal: when the root
+filesystem fails, journald often cannot store the very messages that explain it.
+
+Sources:
+  /proc/self/mountinfo   a disk filesystem became read-only
+  /sys/fs/btrfs, ext4    filesystem error counters increased
+  /dev/kmsg              kernel messages that match RULES
+
+A notification explains the problem in plain language (MESSAGES) and quotes one technical line. The
+complete details go to a report file for whoever investigates the problem.
+"""
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import select
+import sys
+import threading
+import time
+
+APP_NAME = "System health"
+UPDATE_INTERVAL = 60  # seconds between updates of the same notification
+MAX_REPORT = 5_000_000  # bytes
+DISK_FS = {"btrfs", "ext2", "ext3", "ext4", "xfs", "f2fs", "bcachefs", "vfat", "exfat", "ntfs3"}
+
+# {key: (title, explanation)}, written for people who do not know what a filesystem is.
+MESSAGES = {
+    "readonly": (
+        "Changes can no longer be saved",
+        "The system has stopped writing to a disk, usually to protect your data after an error. "
+        "New changes to files on it will be lost. Save open work to a USB stick or network drive "
+        "and back up important files before you restart the computer."),
+    "fs": (
+        "Problem with stored files",
+        "The system found errors in the data on a disk. Some files may be damaged. Back up "
+        "important files soon, but keep your older backups as well."),
+    "disk": (
+        "A disk is not working properly",
+        "The computer had trouble reading from or writing to a disk. The disk may be failing or "
+        "badly connected. Back up important files soon."),
+    "hardware": (
+        "The computer reported a hardware problem",
+        "A component such as the processor or memory reported an error. If this happens again, "
+        "have the computer checked. Make sure that you have a current backup."),
+    "kernel": (
+        "The system had an internal error",
+        "The computer may become unstable. Save your work and restart when it suits you. If this "
+        "happens again, ask someone with Linux experience for help."),
+}
+
+# (key, pattern), first match wins
+RULES = [(key, re.compile(pattern)) for key, pattern in [
+    ("fs",
+     r"forced readonly|[Rr]emounting filesystem read-only"
+     r"|^BTRFS:? (error|critical)"
+     r"|^BTRFS warning.*(csum|checksum|generation|transid|corrupt)"
+     r"|^EXT4-fs error|^XFS .*([Cc]orruption|[Ss]hutdown|[Ss]hutting down)|^FAT-fs .*error"
+     r"|^WARNING: .*\bfs/(btrfs|ext4|xfs|f2fs|bcachefs)/"),
+    ("disk",
+     r"I/O error, dev |critical (medium|target|space allocation) error"
+     r"|^nvme .*(timeout|controller is down|[Dd]isabling device|[Rr]emoving after probe)"),
+    ("hardware",
+     r"\[Hardware Error\]|[Mm]achine [Cc]heck (events|[Ee]xception)|^EDAC .*\b[CU]E\b"),
+    ("kernel",
+     r"^BUG: |^Oops|^kernel BUG at |^general protection fault|^watchdog: BUG"
+     r"|blocked for more than \d+ seconds"),
+]]
+
+
+def classify(line, ignore=()):
+    """Return the key of a kernel message worth reporting, else None."""
+    if any(pattern.search(line) for pattern in ignore):
+        return None
+    for key, pattern in RULES:
+        if pattern.search(line):
+            return key
+    return None
+
+
+def parse_mountinfo(text):
+    """Return {device number: (mount point, source, read-only)} for disk filesystems."""
+    mounts = {}
+    for line in text.splitlines():
+        left, _, right = line.partition(" - ")
+        fields, (fstype, source, options) = left.split(), right.split(" ", 2)
+        if fstype not in DISK_FS:
+            continue
+        # Only the superblock options (the last field) show a read-only state caused by an error.
+        # The per-mount options before the dash still say "rw" then.
+        readonly = not {"ro", "emergency_ro", "shutdown"}.isdisjoint(options.split(","))
+        target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+        mounts.setdefault(fields[2], (target, source, readonly))
+    return mounts
+
+
+class MountWatcher:
+    def __init__(self):
+        self.readonly = {}
+
+    def check(self, text):
+        """Return [(mount point, source)] that newly became read-only."""
+        mounts = parse_mountinfo(text)
+        # Media that is read-only when first seen is normal, a read-only / is not.
+        found = [(target, source) for dev, (target, source, readonly) in mounts.items()
+                 if readonly and not self.readonly.get(dev, target != "/")]
+        self.readonly = {dev: readonly for dev, (_, _, readonly) in mounts.items()}
+        return found
+
+
+def read_counters(root="/sys/fs"):
+    """Return {name: value} for the error counters of all mounted btrfs and ext4 filesystems."""
+    counters = {}
+    for path in (glob.glob(f"{root}/btrfs/*/devinfo/*/error_stats")
+                 + glob.glob(f"{root}/ext4/*/errors_count")):
+        name = os.path.dirname(os.path.relpath(path, root)).replace("/devinfo/", "/")
+        try:
+            with open(path) as f:
+                for line in f:
+                    *label, value = line.split()   # btrfs: "write_errs 0", ext4: "0"
+                    counters[f"{name} {label[0] if label else 'errors'}"] = int(value)
+        except (OSError, ValueError):
+            pass   # unmounted in the meantime
+    return counters
+
+
+def increased(old, new):
+    """Return a description of every counter that grew. Unknown counters only set the baseline."""
+    return [f"{name}: {old[name]} → {value}" for name, value in new.items()
+            if value > old.get(name, value)]
+
+
+class KernelLog:
+    def __init__(self, last_seq=-1):
+        self.last_seq = last_seq
+        self.context = collections.deque(maxlen=2000)   # messages for the next report
+        self.fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
+
+    def read(self):
+        """Yield new messages from the kernel itself, starting with the backlog of this boot."""
+        while True:
+            try:
+                record = os.read(self.fd, 16384).decode(errors="replace")
+            except BlockingIOError:
+                return
+            except BrokenPipeError:   # overrun, the next read returns the oldest remaining record
+                continue
+            head, _, message = record.partition(";")
+            priority, seq, usec = (int(x) for x in head.split(",")[:3])
+            if seq <= self.last_seq:
+                continue
+            self.last_seq = seq
+            if priority >> 3 == 0:    # other facilities are written by user space
+                line = message.split("\n", 1)[0]
+                self.context.append(f"[{usec / 1e6:12.6f}] {line}")
+                yield line
+
+
+class PrintBackend:
+    def notify(self, title, body, _replaces):
+        print(f"--- {title}\n{body}\n", flush=True)
+        return 0
+
+
+class DBusBackend:
+    """org.freedesktop.Notifications, implemented by KDE Plasma, GNOME, Xfce, dunst, mako, ..."""
+
+    def __init__(self):
+        import dbus   # imported at startup because the disk may be unreadable later
+        self.dbus = dbus
+        self.interface = None
+
+    def notify(self, title, body, replaces):
+        dbus = self.dbus
+        body = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        try:
+            if self.interface is None:
+                service = "org.freedesktop.Notifications"
+                self.interface = dbus.Interface(
+                    dbus.SessionBus(private=True).get_object(
+                        service, "/org/freedesktop/Notifications"), service)
+            # Critical and without expiry, so that it stays until it is dismissed.
+            return int(self.interface.Notify(
+                APP_NAME, dbus.UInt32(replaces), "dialog-error", title, body,
+                dbus.Array([], signature="s"), {"urgency": dbus.Byte(2)}, 0, timeout=5))
+        except dbus.DBusException as err:
+            print(f"cannot notify, will retry: {err}", file=sys.stderr, flush=True)
+            self.interface = None
+            return None
+
+
+class Report:
+    """Collects technical details in a file, in RAM first because the disk may be the problem."""
+
+    def __init__(self, ram_dir, disk_dir):
+        name = time.strftime("report-%Y%m%d-%H%M%S.txt")
+        self.ram_path, self.disk_path = f"{ram_dir}/{name}", f"{disk_dir}/{name}"
+
+    def append(self, events, context):
+        """Add events and kernel messages. Return the path to show to the user, or None."""
+        try:
+            os.makedirs(os.path.dirname(self.ram_path), mode=0o700, exist_ok=True)
+            with open(self.ram_path, "a") as f:
+                if f.tell() < MAX_REPORT:
+                    f.write(self.format(events, context))
+        except OSError as err:
+            print(f"cannot write report: {err}", file=sys.stderr, flush=True)
+            return None
+        # A failing disk can block for minutes, which must not delay the notification.
+        copied = []
+        thread = threading.Thread(target=self.copy_to_disk, args=(copied,), daemon=True)
+        thread.start()
+        thread.join(timeout=2)
+        return self.disk_path if copied else self.ram_path
+
+    def copy_to_disk(self, copied):
+        try:
+            os.makedirs(os.path.dirname(self.disk_path), mode=0o700, exist_ok=True)
+            with open(self.ram_path) as source, open(self.disk_path, "w") as target:
+                target.write(source.read())
+                target.flush()
+                os.fsync(target.fileno())
+            copied.append(True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def format(events, context):
+        with open("/proc/self/mountinfo") as f:
+            mounts = parse_mountinfo(f.read()).values()
+        return "\n".join([
+            time.strftime("=== %Y-%m-%d %H:%M:%S %z"), "Kernel: " + " ".join(os.uname()[2:]),
+            "", "Detected:", *(f"  [{key}] {detail}" for key, detail in events),
+            "", "Disk filesystems:",
+            *(f"  {source} on {target}: {'READ-ONLY' if readonly else 'writable'}"
+              for target, source, readonly in mounts),
+            "", "Error counters:", *(f"  {name}: {n}" for name, n in read_counters().items()),
+            "", "Kernel messages (since the previous entry, if any):", *context, "", ""])
+
+
+class Notifier:
+    """Groups events by key, so that a flood of errors updates one notification."""
+
+    def __init__(self, backend, write_report=lambda events: None, clock=time.monotonic):
+        self.backend = backend
+        self.write_report = write_report
+        self.clock = clock
+        self.events = {}
+        self.unreported = collections.deque(maxlen=200)
+        self.report_path = None
+
+    def add(self, key, detail):
+        event = self.events.setdefault(key, {"count": 0, "id": 0, "sent": None, "pending": False})
+        if not event["pending"]:   # the first message of a burst is the most informative one
+            event["detail"] = detail
+        event.update(count=event["count"] + 1, pending=True)
+        self.unreported.append((key, detail))
+
+    def flush(self):
+        """Send what is due. Return False if something could not be delivered yet."""
+        due = [(key, event) for key, event in self.events.items() if event["pending"] and (
+            event["sent"] is None or self.clock() - event["sent"] >= UPDATE_INTERVAL)]
+        if due and self.unreported:
+            self.report_path = self.write_report(list(self.unreported)) or self.report_path
+            self.unreported.clear()
+        delivered = True
+        for key, event in due:
+            title, body = compose(key, event["detail"], event["count"], self.report_path)
+            result = self.backend.notify(title, body, event["id"])
+            if result is None:
+                delivered = False
+            else:
+                event.update(id=result, sent=self.clock(), pending=False)
+        return delivered
+
+
+def compose(key, detail, count, report_path):
+    title, explanation = MESSAGES[key]
+    more = f" (+{count - 1} more)" if count > 1 else ""
+    body = f"{explanation}\n\nTechnical details: {detail[:200]}{more}"
+    if report_path:
+        body += f"\nFull report: {report_path}"
+        if report_path.startswith("/run/"):
+            body += " (deleted on restart, copy it to a USB stick first)"
+    return title, body
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(data, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass   # expected while the filesystem is read-only
+
+
+def monitor(backend, interval, ignore, persistent):
+    # In RAM, i.e. per boot: a restart of the monitor does not repeat old messages.
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    seq_file = f"{runtime_dir}/syshealth-notify/seq.json"
+    # On disk: errors counted before login or during another session are reported, too.
+    state_dir = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    counter_file = f"{state_dir}/syshealth-notify/counters.json"
+    report = Report(f"{runtime_dir}/syshealth-notify", f"{state_dir}/syshealth-notify")
+    counters = load_state(counter_file) if persistent else {}
+    saved_seq = load_state(seq_file).get("seq", -1) if persistent else -1
+
+    poll = select.poll()
+    try:
+        log = KernelLog(saved_seq)
+        poll.register(log.fd, select.POLLIN)
+    except PermissionError:
+        log = None
+        print("no access to /dev/kmsg (kernel.dmesg_restrict=1?), kernel messages are not monitored",
+              file=sys.stderr, flush=True)
+
+    def write_report(events):
+        context = list(log.context) if log else ["not available, no access to /dev/kmsg"]
+        if log:
+            log.context.clear()
+        return report.append(events, context)
+
+    mounts = MountWatcher()
+    notifier = Notifier(backend, write_report) if persistent else Notifier(backend)
+    next_check = time.monotonic()
+    while True:
+        poll.poll(max(0, next_check - time.monotonic()) * 1000)
+        for line in log.read() if log else ():
+            key = classify(line, ignore)
+            if key:
+                notifier.add(key, line)
+
+        if time.monotonic() >= next_check:
+            next_check = time.monotonic() + interval
+            with open("/proc/self/mountinfo") as f:
+                for target, source in mounts.check(f.read()):
+                    notifier.add("readonly", f"{source} on {target} became read-only")
+            current = read_counters()
+            for change in increased(counters, current):
+                notifier.add("fs", f"error counter {change}")
+            if any(counters.get(name) != value for name, value in current.items()):
+                counters.update(current)
+                if persistent:
+                    save_state(counter_file, counters)
+
+        if notifier.flush() and persistent and log and log.last_seq != saved_seq:
+            saved_seq = log.last_seq
+            save_state(seq_file, {"seq": saved_seq})
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Desktop notifications for filesystem, disk and hardware errors.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test", action="store_true", help="send a sample notification and exit")
+    mode.add_argument("--dry-run", action="store_true", help="print instead of notifying, write no files")
+    mode.add_argument("--replay", metavar="FILE",
+                      help="print the lines of a saved dmesg output that would notify, and exit")
+    parser.add_argument("--interval", type=float, default=5, metavar="SECONDS",
+                        help="time between checks of mounts and counters (default: %(default)s)")
+    parser.add_argument("--ignore", type=re.compile, action="append", default=[], metavar="REGEX",
+                        help="ignore matching kernel messages (can be repeated)")
+    args = parser.parse_args()
+    if args.interval <= 0:
+        parser.error("--interval must be positive")
+
+    if args.replay:
+        with open(args.replay, errors="replace") as f:
+            for line in f:
+                line = re.sub(r"^\[ *[\d.]+\] ", "", line.rstrip("\n"))
+                key = classify(line, args.ignore)
+                if key:
+                    print(f"{key:9}{line}")
+        return 0
+
+    backend = PrintBackend() if args.dry_run else DBusBackend()
+    if args.test:
+        title, body = compose("fs", "this is only a test, nothing is wrong", 1, None)
+        result = backend.notify(f"Test: {title}", body, 0)
+        return 0 if result is not None else 1
+    monitor(backend, args.interval, args.ignore, persistent=not args.dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
