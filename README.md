@@ -35,6 +35,8 @@ Requirements: Linux, Python 3.9 or newer, dbus-python (`dev-python/dbus-python` 
 desktops are untested.
 
 ```sh
+git clone https://github.com/eseifert/syshealth-notify.git
+cd syshealth-notify
 make install PREFIX=$HOME/.local
 systemctl --user daemon-reload
 systemctl --user enable --now syshealth-notify.service
@@ -51,6 +53,27 @@ systemctl --user disable --now syshealth-notify.service
 make uninstall PREFIX=$HOME/.local
 ```
 
+### Gentoo
+
+[`packaging/gentoo`](packaging/gentoo) contains a live ebuild. To install it from a local ebuild
+repository, run as root in the cloned directory:
+
+```sh
+eselect repository create local   # only if you have no local repository yet
+mkdir -p /var/db/repos/local/app-admin/syshealth-notify
+cp packaging/gentoo/* /var/db/repos/local/app-admin/syshealth-notify/
+ebuild /var/db/repos/local/app-admin/syshealth-notify/syshealth-notify-9999.ebuild manifest
+echo 'app-admin/syshealth-notify **' >> /etc/portage/package.accept_keywords/syshealth-notify
+emerge --ask app-admin/syshealth-notify
+```
+
+Then start the service as your desktop user:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now syshealth-notify.service
+```
+
 ### Access to kernel messages
 
 Some distributions set `kernel.dmesg_restrict=1`. Kernel messages are not monitored then, and the
@@ -65,6 +88,7 @@ syshealth-notify --test           send a sample notification
 syshealth-notify --dry-run        print instead of notifying
 syshealth-notify --replay FILE    show which lines of a saved dmesg output would notify
 syshealth-notify --ignore REGEX   ignore matching kernel messages (can be repeated)
+syshealth-notify --interval SEC   time between checks of mounts and counters (default: 5)
 ```
 
 Reports are written to `$XDG_RUNTIME_DIR/syshealth-notify` (in RAM) and copied to
@@ -80,8 +104,9 @@ hardware details, so read them before you share them.
 
 ## Development
 
-`make check` runs the tests. Rules and texts are in `RULES` and `MESSAGES` at the top of the script.
+`make check` runs the tests. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report missed or
+false alarms and add rules, and [CHANGELOG.md](CHANGELOG.md) for changes.
 
 ## License
 
-MIT
+[MIT](LICENSE)
